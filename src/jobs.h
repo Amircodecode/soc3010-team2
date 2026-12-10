@@ -1,0 +1,41 @@
+#ifndef JOBS_H
+#define JOBS_H
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <time.h>
+
+#define JOB_COMMAND_CAPACITY 4096
+#define JOB_OUTPUT_PATH_CAPACITY 64
+
+enum job_state {
+    JOB_QUEUED,
+    JOB_RUNNING,
+    JOB_DONE,
+    JOB_KILLED_TIMEOUT,
+    JOB_KILLED_SIGNAL,
+    JOB_CANCELLED
+};
+
+struct job {
+    int number;
+    char command[JOB_COMMAND_CAPACITY];
+    int timeout;
+    int priority;
+    enum job_state state;
+    int exit_code;
+    int signal_number;
+    int worker_id;
+    time_t submitted_at;
+    char output_path[JOB_OUTPUT_PATH_CAPACITY];
+};
+
+int job_new(const char *command, int timeout, int priority);
+bool job_find(int number, struct job *out);
+
+bool job_change(int number, enum job_state expected_state,
+                enum job_state new_state, int result, int worker_id);
+
+bool job_status_line(int number, char *buffer, size_t capacity);
+
+#endif
