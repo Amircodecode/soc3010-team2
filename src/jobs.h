@@ -41,4 +41,14 @@ bool job_status_line(int number, char *buffer, size_t capacity);
 void jobs_attach_journal(int fd);
 /* Restore an empty table before starting the server threads. */
 bool jobs_restore(const char *path);
+bool job_save_output(int number, const void *data, size_t size);
+enum job_fetch_result {
+    JOB_FETCH_OK,
+    JOB_FETCH_UNKNOWN,
+    JOB_FETCH_NOT_FINISHED,
+    JOB_FETCH_IO_ERROR
+};
+
+/* On success, the caller reads and closes *fd. */
+enum job_fetch_result job_open_output(int number, int *fd);
 #endif

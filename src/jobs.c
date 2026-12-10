@@ -5,7 +5,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
 #include <errno.h>
+#include <fcntl.h>
 #define TEAM_NUMBER 2
 
 struct job_entry {
@@ -381,4 +384,66 @@ bool jobs_restore(const char *path)
     }
 
     return true;
+}
+
+bool job_save_output(int number, const void *data, size_t size)
+{
+    struct job job;
+    if ((data == NULL && size != 0) || !job_find(number, &job)) {
+        return false;
+    }
+
+    if (mkdir("out", 0755) == -1 && errno != EEXIST) {
+        return false;
+    }
+
+    char temporary_path[JOB_OUTPUT_PATH_CAPACITY + sizeof ".tmp.XXXXXX"];
+    snprintf(temporary_path, sizeof temporary_path, "%s.tmp.XXXXXX",
+             job.output_path);
+
+    int fd = mkstemp(temporary_path);
+    if (fd == -1) {
+        return false;
+    }
+
+    FILE *output = fdopen(fd, "wb");
+    if (output == NULL) {
+        close(fd);
+        unlink(temporary_path);
+        return false;
+    }
+
+    bool saved = (size == 0 || fwrite(data, 1, size, output) == size) &&
+                 fflush(output) == 0 &&
+                 fsync(fd) == 0;
+
+    if (fclose(output) == EOF) {
+        saved = false;
+    }
+
+    if (!saved || rename(temporary_path, job.output_path) == -1) {
+        unlink(temporary_path);
+        return false;
+    }
+
+    return true;
+}
+enum job_fetch_result job_open_output(int number, int *fd)
+{
+    if (fd == NULL) {
+        return JOB_FETCH_IO_ERROR;
+    }
+    *fd = -1;
+
+    struct job job;
+    if (!job_find(number, &job)) {
+        return JOB_FETCH_UNKNOWN;
+    }
+
+    if (job.state == JOB_QUEUED || job.state == JOB_RUNNING) {
+        return JOB_FETCH_NOT_FINISHED;
+    }
+
+    *fd = open(job.output_path, O_RDONLY | O_CLOEXEC);
+    return *fd >= 0 ? JOB_FETCH_OK : JOB_FETCH_IO_ERROR;
 }
