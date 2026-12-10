@@ -1,11 +1,11 @@
 #include "jobs.h"
-
+#include "journal.h"
 #include <limits.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-
+#include <errno.h>
 #define TEAM_NUMBER 2
 
 struct job_entry {
@@ -16,6 +16,41 @@ struct job_entry {
 static struct job_entry *jobs;
 static int last_job_number;
 static pthread_mutex_t jobs_mutex = PTHREAD_MUTEX_INITIALIZER;
+static int journal_fd = -1;
+static bool journal_failed;
+
+static bool format_status(int number, const struct job *job,
+                          char *buffer, size_t capacity);
+
+void jobs_attach_journal(int fd)
+{
+    journal_fd = fd;
+}
+
+static bool append_event_locked(const char *line)
+{
+    if (journal_failed) {
+        return false;
+    }
+
+    if (journal_fd >= 0 && journal_append(journal_fd, line) == -1) {
+        journal_failed = true;
+        return false;
+    }
+
+    return true;
+}
+
+static void insert_job(struct job_entry *entry, int number)
+{
+    entry->job.number = number;
+    snprintf(entry->job.output_path, sizeof entry->job.output_path,
+             "out/T%d-%d", TEAM_NUMBER, number);
+
+    entry->next = jobs;
+    jobs = entry;
+    last_job_number = number;
+}
 
 int job_new(const char *command, int timeout, int priority)
 {
@@ -49,14 +84,20 @@ int job_new(const char *command, int timeout, int priority)
         return -1;
     }
 
-    int number = ++last_job_number;
-    entry->job.number = number;
-    snprintf(entry->job.output_path, sizeof entry->job.output_path,
-             "out/T%d-%d", TEAM_NUMBER, number);
+    int number = last_job_number + 1;
+char line[JOURNAL_LINE];
 
-    entry->next = jobs;
-    jobs = entry;
+int length = snprintf(line, sizeof line, "SUBMIT T%d-%d %d %d %s",
+                      TEAM_NUMBER, number, timeout, priority, command);
 
+if (length < 0 || (size_t)length >= sizeof line ||
+    strchr(command, '\n') != NULL || !append_event_locked(line)) {
+    pthread_mutex_unlock(&jobs_mutex);
+    free(entry);
+    return -1;
+}
+
+    insert_job(entry, number);
     pthread_mutex_unlock(&jobs_mutex);
     return number;
 }
@@ -110,10 +151,23 @@ bool job_change(int number, enum job_state expected_state,
             return false;
         }
 
-        job->state = new_state;
-        job->exit_code = new_state == JOB_DONE ? result : 0;
-        job->signal_number = new_state == JOB_KILLED_SIGNAL ? result : 0;
-        job->worker_id = new_state == JOB_RUNNING ? worker_id : -1;
+        struct job updated = *job;
+updated.state = new_state;
+updated.exit_code = new_state == JOB_DONE ? result : 0;
+updated.signal_number = new_state == JOB_KILLED_SIGNAL ? result : 0;
+updated.worker_id = new_state == JOB_RUNNING ? worker_id : -1;
+
+char line[JOURNAL_LINE] = "STATE ";
+const size_t prefix_length = sizeof "STATE " - 1;
+
+if (!format_status(number, &updated, line + prefix_length,
+                   sizeof line - prefix_length) ||
+    !append_event_locked(line)) {
+    pthread_mutex_unlock(&jobs_mutex);
+    return false;
+}
+
+*job = updated;
 
         pthread_mutex_unlock(&jobs_mutex);
         return true;
@@ -123,19 +177,20 @@ bool job_change(int number, enum job_state expected_state,
     return false;
 }
 
-bool job_status_line(int number, char *buffer, size_t capacity)
+static bool format_status(int number, const struct job *job,
+                          char *buffer, size_t capacity)
 {
     if (buffer == NULL || capacity == 0) {
         return false;
     }
 
-    struct job job;
+
     const char *status = "UNKNOWN";
     int detail = 0;
     bool has_detail = false;
 
-    if (job_find(number, &job)) {
-        switch (job.state) {
+    if (job!=NULL) {
+        switch (job->state) {
         case JOB_QUEUED:
             status = "QUEUED";
             break;
@@ -144,7 +199,7 @@ bool job_status_line(int number, char *buffer, size_t capacity)
             break;
         case JOB_DONE:
             status = "DONE";
-            detail = job.exit_code;
+            detail = job->exit_code;
             has_detail = true;
             break;
         case JOB_KILLED_TIMEOUT:
@@ -152,7 +207,7 @@ bool job_status_line(int number, char *buffer, size_t capacity)
             break;
         case JOB_KILLED_SIGNAL:
             status = "KILLED SIGNAL";
-            detail = job.signal_number;
+            detail = job->signal_number;
             has_detail = true;
             break;
         case JOB_CANCELLED:
@@ -171,4 +226,159 @@ bool job_status_line(int number, char *buffer, size_t capacity)
     }
 
     return length >= 0 && (size_t)length < capacity;
+}
+bool job_status_line(int number, char *buffer, size_t capacity)
+{
+    struct job job;
+    const struct job *found = job_find(number, &job) ? &job : NULL;
+
+    return format_status(number, found, buffer, capacity);
+}
+
+
+
+static bool parse_number(const char **cursor, int minimum, int maximum,
+                         char delimiter, int *result)
+{
+    const char *start = *cursor;
+    if (*start < '0' || *start > '9') {
+        return false;
+    }
+
+    char *end;
+    errno = 0;
+    long value = strtol(start, &end, 10);
+    if (errno == ERANGE || value < minimum || value > maximum ||
+        *end != delimiter) {
+        return false;
+    }
+
+    *result = (int)value;
+    *cursor = delimiter == '\0' ? end : end + 1;
+    return true;
+}
+
+static bool restore_submit(int number, const char *fields)
+{
+    int timeout;
+    int priority;
+
+    if (number <= last_job_number ||
+        !parse_number(&fields, 1, INT_MAX, ' ', &timeout) ||
+        !parse_number(&fields, 0, 9, ' ', &priority) ||
+        *fields == '\0' || strlen(fields) >= JOB_COMMAND_CAPACITY) {
+        return true;
+    }
+
+    struct job_entry *entry = calloc(1, sizeof *entry);
+    if (entry == NULL) {
+        return false;
+    }
+
+    strcpy(entry->job.command, fields);
+    entry->job.timeout = timeout;
+    entry->job.priority = priority;
+    entry->job.state = JOB_QUEUED;
+    entry->job.worker_id = -1;
+    entry->job.submitted_at = time(NULL);
+
+    insert_job(entry, number);
+    return true;
+}
+
+static void restore_state(int number, const char *fields)
+{
+    enum job_state state;
+    int result = 0;
+
+    if (strcmp(fields, "QUEUED") == 0) {
+        state = JOB_QUEUED;
+    } else if (strcmp(fields, "RUNNING") == 0) {
+        state = JOB_RUNNING;
+    } else if (strcmp(fields, "CANCELLED") == 0) {
+        state = JOB_CANCELLED;
+    } else if (strcmp(fields, "KILLED TIMEOUT") == 0) {
+        state = JOB_KILLED_TIMEOUT;
+    } else if (strncmp(fields, "DONE ", 5) == 0) {
+        fields += 5;
+        if (!parse_number(&fields, 0, 255, '\0', &result)) {
+            return;
+        }
+        state = JOB_DONE;
+    } else if (strncmp(fields, "KILLED SIGNAL ", 14) == 0) {
+        fields += 14;
+        if (!parse_number(&fields, 1, INT_MAX, '\0', &result)) {
+            return;
+        }
+        state = JOB_KILLED_SIGNAL;
+    } else {
+        return;
+    }
+
+    for (struct job_entry *entry = jobs; entry != NULL; entry = entry->next) {
+        struct job *job = &entry->job;
+        if (job->number == number) {
+            job->state = state;
+            job->exit_code = state == JOB_DONE ? result : 0;
+            job->signal_number = state == JOB_KILLED_SIGNAL ? result : 0;
+            return;
+        }
+    }
+}
+
+static bool apply_replay_line(const char *line)
+{
+    bool is_submit = strncmp(line, "SUBMIT ", 7) == 0;
+    if (!is_submit && strncmp(line, "STATE ", 6) != 0) {
+        return true;
+    }
+
+    const char *fields = line + (is_submit ? 7 : 6);
+    if (*fields != 'T') {
+        return true;
+    }
+    fields++;
+
+    int team;
+    int number;
+    if (!parse_number(&fields, TEAM_NUMBER, TEAM_NUMBER, '-', &team) ||
+        !parse_number(&fields, 1, INT_MAX, ' ', &number)) {
+        return true;
+    }
+
+    if (is_submit) {
+        return restore_submit(number, fields);
+    }
+
+    restore_state(number, fields);
+    return true;
+}
+
+bool jobs_restore(const char *path)
+{
+    if (jobs != NULL || journal_fd >= 0) {
+        return false;
+    }
+
+    int reader = journal_read_open(path);
+    if (reader < 0) {
+        return errno == ENOENT;
+    }
+
+    char line[JOURNAL_LINE];
+    while (journal_next(reader, line, sizeof line) == 1) {
+        if (!apply_replay_line(line)) {
+            journal_read_close(reader);
+            return false;
+        }
+    }
+    journal_read_close(reader);
+
+    for (struct job_entry *entry = jobs; entry != NULL; entry = entry->next) {
+        if (entry->job.state == JOB_RUNNING) {
+            entry->job.state = JOB_QUEUED;
+        }
+    }
+
+    return true;
 }

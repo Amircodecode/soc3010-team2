@@ -37,5 +37,8 @@ bool job_change(int number, enum job_state expected_state,
                 enum job_state new_state, int result, int worker_id);
 
 bool job_status_line(int number, char *buffer, size_t capacity);
-
+/* Call before starting the threads. The caller owns the descriptor. */
+void jobs_attach_journal(int fd);
+/* Restore an empty table before starting the server threads. */
+bool jobs_restore(const char *path);
 #endif
