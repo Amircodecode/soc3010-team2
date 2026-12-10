@@ -41,7 +41,8 @@ Client verbs: `submit "<command>" <timeout> [priority]`, `status <id>`, `cancel 
 ## Layout
 
 ```
-src/      server.c, worker.c, client.c and shared headers (journal.h is the given file, unchanged)
+src/      server.c, sched.c, jobs.c (server), worker.c, client.c, proto.c (shared by all three)
+          net.h (from Homework 2) and journal.h (Details 2) are the given files, unchanged
 tests/    test scripts
 ```
 
