@@ -1,0 +1,9 @@
+# programs built by make
+/server
+/worker
+/client
+*.o
+
+# created by the server at run time
+jobs.log
+out/

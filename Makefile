@@ -1,0 +1,18 @@
+CC = gcc
+CFLAGS = -Wall -pthread
+
+all: server worker client
+
+server: src/server.c src/journal.h
+	$(CC) $(CFLAGS) -o server src/server.c
+
+worker: src/worker.c
+	$(CC) $(CFLAGS) -o worker src/worker.c
+
+client: src/client.c
+	$(CC) $(CFLAGS) -o client src/client.c
+
+clean:
+	rm -f server worker client
+
+.PHONY: all clean
