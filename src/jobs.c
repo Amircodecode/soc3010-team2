@@ -535,3 +535,46 @@ bool job_finish_from_worker(int number, int worker_id, enum job_state state,
     pthread_mutex_unlock(&jobs_mutex);
     return finished;
 }
+bool jobs_list_queued(int **numbers, size_t *count)
+{
+    if (numbers == NULL || count == NULL) {
+        return false;
+    }
+
+    *numbers = NULL;
+    *count = 0;
+
+    pthread_mutex_lock(&jobs_mutex);
+
+    size_t queued_count = 0;
+    for (struct job_entry *entry = jobs; entry != NULL; entry = entry->next) {
+        if (entry->job.state == JOB_QUEUED) {
+            queued_count++;
+        }
+    }
+
+    if (queued_count == 0) {
+        pthread_mutex_unlock(&jobs_mutex);
+        return true;
+    }
+
+    int *queued = calloc(queued_count, sizeof *queued);
+    if (queued == NULL) {
+        pthread_mutex_unlock(&jobs_mutex);
+        return false;
+    }
+
+    /* The list stores newest jobs first. Fill the array from the end. */
+    size_t index = queued_count;
+    for (struct job_entry *entry = jobs; entry != NULL; entry = entry->next) {
+        if (entry->job.state == JOB_QUEUED) {
+            queued[--index] = entry->job.number;
+        }
+    }
+
+    pthread_mutex_unlock(&jobs_mutex);
+
+    *numbers = queued;
+    *count = queued_count;
+    return true;
+}
