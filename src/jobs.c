@@ -493,3 +493,45 @@ enum job_cancel_result job_request_cancel(int number, int *worker_id)
     pthread_mutex_unlock(&jobs_mutex);
     return result;
 }
+
+bool job_finish_from_worker(int number, int worker_id, enum job_state state,
+                            int result, const void *data, size_t size)
+{
+    switch (state) {
+    case JOB_DONE:
+        if (result < 0 || result > 255) {
+            return false;
+        }
+        break;
+    case JOB_KILLED_SIGNAL:
+        if (result <= 0) {
+            return false;
+        }
+        break;
+    case JOB_KILLED_TIMEOUT:
+    case JOB_CANCELLED:
+        break;
+    default:
+        return false;
+    }
+
+    pthread_mutex_lock(&jobs_mutex);
+
+    bool finished = false;
+    for (struct job_entry *entry = jobs; entry != NULL; entry = entry->next) {
+        struct job *job = &entry->job;
+        if (job->number != number) {
+            continue;
+        }
+
+        if (job->state == JOB_RUNNING && job->worker_id == worker_id) {
+            finished = save_output(job->output_path, data, size) &&
+                       record_state_locked(job, state, result, -1);
+        }
+
+        break;
+    }
+
+    pthread_mutex_unlock(&jobs_mutex);
+    return finished;
+}

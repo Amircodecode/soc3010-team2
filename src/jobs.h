@@ -61,4 +61,6 @@ enum job_cancel_result {
 
 /* For JOB_CANCEL_NEEDS_WORKER, returns the assigned worker through worker_id. */
 enum job_cancel_result job_request_cancel(int number, int *worker_id);
+bool job_finish_from_worker(int number, int worker_id, enum job_state state,
+                            int result, const void *data, size_t size);
 #endif
