@@ -51,4 +51,14 @@ enum job_fetch_result {
 
 /* On success, the caller reads and closes *fd. */
 enum job_fetch_result job_open_output(int number, int *fd);
+enum job_cancel_result {
+    JOB_CANCEL_OK,
+    JOB_CANCEL_NEEDS_WORKER,
+    JOB_CANCEL_ALREADY_FINISHED,
+    JOB_CANCEL_UNKNOWN,
+    JOB_CANCEL_IO_ERROR
+};
+
+/* For JOB_CANCEL_NEEDS_WORKER, returns the assigned worker through worker_id. */
+enum job_cancel_result job_request_cancel(int number, int *worker_id);
 #endif

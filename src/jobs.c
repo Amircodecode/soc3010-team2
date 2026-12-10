@@ -124,6 +124,28 @@ bool job_find(int number, struct job *out)
     pthread_mutex_unlock(&jobs_mutex);
     return false;
 }
+static bool record_state_locked(struct job *job, enum job_state new_state,
+                                int result, int worker_id)
+{
+    struct job updated = *job;
+    updated.state = new_state;
+    updated.exit_code = new_state == JOB_DONE ? result : 0;
+    updated.signal_number = new_state == JOB_KILLED_SIGNAL ? result : 0;
+    updated.worker_id = new_state == JOB_RUNNING ? worker_id : -1;
+
+    char line[JOURNAL_LINE] = "STATE ";
+    const size_t prefix_length = sizeof "STATE " - 1;
+
+    if (!format_status(job->number, &updated, line + prefix_length,
+                       sizeof line - prefix_length) ||
+        !append_event_locked(line)) {
+        return false;
+    }
+
+    *job = updated;
+    return true;
+}
+
 bool job_change(int number, enum job_state expected_state,
                 enum job_state new_state, int result, int worker_id)
 {
@@ -154,26 +176,9 @@ bool job_change(int number, enum job_state expected_state,
             return false;
         }
 
-        struct job updated = *job;
-updated.state = new_state;
-updated.exit_code = new_state == JOB_DONE ? result : 0;
-updated.signal_number = new_state == JOB_KILLED_SIGNAL ? result : 0;
-updated.worker_id = new_state == JOB_RUNNING ? worker_id : -1;
-
-char line[JOURNAL_LINE] = "STATE ";
-const size_t prefix_length = sizeof "STATE " - 1;
-
-if (!format_status(number, &updated, line + prefix_length,
-                   sizeof line - prefix_length) ||
-    !append_event_locked(line)) {
-    pthread_mutex_unlock(&jobs_mutex);
-    return false;
-}
-
-*job = updated;
-
+                bool changed = record_state_locked(job, new_state, result, worker_id);
         pthread_mutex_unlock(&jobs_mutex);
-        return true;
+        return changed;
     }
 
     pthread_mutex_unlock(&jobs_mutex);
@@ -386,10 +391,9 @@ bool jobs_restore(const char *path)
     return true;
 }
 
-bool job_save_output(int number, const void *data, size_t size)
+static bool save_output(const char *output_path, const void *data, size_t size)
 {
-    struct job job;
-    if ((data == NULL && size != 0) || !job_find(number, &job)) {
+    if (data == NULL && size != 0) {
         return false;
     }
 
@@ -399,7 +403,7 @@ bool job_save_output(int number, const void *data, size_t size)
 
     char temporary_path[JOB_OUTPUT_PATH_CAPACITY + sizeof ".tmp.XXXXXX"];
     snprintf(temporary_path, sizeof temporary_path, "%s.tmp.XXXXXX",
-             job.output_path);
+             output_path);
 
     int fd = mkstemp(temporary_path);
     if (fd == -1) {
@@ -421,12 +425,17 @@ bool job_save_output(int number, const void *data, size_t size)
         saved = false;
     }
 
-    if (!saved || rename(temporary_path, job.output_path) == -1) {
+    if (!saved || rename(temporary_path, output_path) == -1) {
         unlink(temporary_path);
         return false;
     }
 
     return true;
+}
+bool job_save_output(int number, const void *data, size_t size)
+{
+    struct job job;
+    return job_find(number, &job) && save_output(job.output_path, data, size);
 }
 enum job_fetch_result job_open_output(int number, int *fd)
 {
@@ -446,4 +455,41 @@ enum job_fetch_result job_open_output(int number, int *fd)
 
     *fd = open(job.output_path, O_RDONLY | O_CLOEXEC);
     return *fd >= 0 ? JOB_FETCH_OK : JOB_FETCH_IO_ERROR;
+}
+enum job_cancel_result job_request_cancel(int number, int *worker_id)
+{
+    if (worker_id == NULL) {
+        return JOB_CANCEL_IO_ERROR;
+    }
+    *worker_id = -1;
+
+    pthread_mutex_lock(&jobs_mutex);
+
+    enum job_cancel_result result = JOB_CANCEL_UNKNOWN;
+
+    for (struct job_entry *entry = jobs; entry != NULL; entry = entry->next) {
+        struct job *job = &entry->job;
+        if (job->number != number) {
+            continue;
+        }
+
+        if (job->state == JOB_QUEUED) {
+            if (save_output(job->output_path, NULL, 0) &&
+                record_state_locked(job, JOB_CANCELLED, 0, -1)) {
+                result = JOB_CANCEL_OK;
+            } else {
+                result = JOB_CANCEL_IO_ERROR;
+            }
+        } else if (job->state == JOB_RUNNING) {
+            *worker_id = job->worker_id;
+            result = JOB_CANCEL_NEEDS_WORKER;
+        } else {
+            result = JOB_CANCEL_ALREADY_FINISHED;
+        }
+
+        break;
+    }
+
+    pthread_mutex_unlock(&jobs_mutex);
+    return result;
 }
