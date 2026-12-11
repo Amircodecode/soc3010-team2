@@ -569,6 +569,29 @@ static int handle_result(int fd, int worker_id, const char *args)
     return 0;
 }
 
+/*
+ * A worker has gone: its RUNNING jobs must not stay RUNNING forever.
+ * Ali's jobs_worker_gone() turns them back into QUEUED (and journals it);
+ * we put them back into the queue and give them to another worker.
+ * They start again from the beginning, the same rule as after a restart.
+ */
+static void requeue_jobs_of_worker(int worker_id)
+{
+    int *numbers = NULL;
+    size_t count = jobs_worker_gone(worker_id, &numbers);
+    struct job job;
+
+    for (size_t i = 0; i < count; i++) {
+        if (job_find(numbers[i], &job))
+            sched_add(job.number, job.priority, job.submitted_at);
+        say("job T%d-%d back in the queue (its worker left)", TEAM, numbers[i]);
+    }
+    free(numbers);
+
+    if (count > 0)
+        dispatch();
+}
+
 /* The worker stays connected: it sends HELLO once, then RESULTs. */
 static void handle_worker(int fd, const char *hello)
 {
@@ -601,8 +624,7 @@ static void handle_worker(int fd, const char *hello)
 
     worker_remove(id);
     say("worker %d disconnected", id);
-    /* Its RUNNING jobs go back to the queue with Ali's jobs_worker_gone()
-     * as soon as it is on his branch (see the note in the group). */
+    requeue_jobs_of_worker(id);
 }
 
 /* ---------- one thread per connection ---------- */
