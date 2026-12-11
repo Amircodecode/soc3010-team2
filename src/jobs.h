@@ -64,5 +64,10 @@ enum job_cancel_result job_request_cancel(int number, int *worker_id);
 bool job_finish_from_worker(int number, int worker_id, enum job_state state,
                             int result, const void *data, size_t size);
 /* Returns queued job numbers in submission order. Caller frees *numbers. */
+
 bool jobs_list_queued(int **numbers, size_t *count);
+/* Returns the number of jobs successfully requeued, oldest first.
+ * Sets *numbers to NULL if none were requeued. Caller frees *numbers.
+ */
+size_t jobs_worker_gone(int worker_id, int **numbers);
 #endif

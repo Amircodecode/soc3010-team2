@@ -578,3 +578,64 @@ bool jobs_list_queued(int **numbers, size_t *count)
     *count = queued_count;
     return true;
 }
+size_t jobs_worker_gone(int worker_id, int **numbers)
+{
+    if (numbers == NULL) {
+        return 0;
+    }
+    *numbers = NULL;
+
+    if (worker_id < 0) {
+        return 0;
+    }
+
+    pthread_mutex_lock(&jobs_mutex);
+
+    size_t count = 0;
+    for (struct job_entry *entry = jobs; entry != NULL; entry = entry->next) {
+        const struct job *job = &entry->job;
+        if (job->state == JOB_RUNNING && job->worker_id == worker_id) {
+            count++;
+        }
+    }
+
+    if (count == 0) {
+        pthread_mutex_unlock(&jobs_mutex);
+        return 0;
+    }
+
+    int *requeued = calloc(count, sizeof *requeued);
+    if (requeued == NULL) {
+        pthread_mutex_unlock(&jobs_mutex);
+        return 0;
+    }
+
+    size_t remaining = count;
+    for (struct job_entry *entry = jobs; entry != NULL; entry = entry->next) {
+        struct job *job = &entry->job;
+        if (job->state != JOB_RUNNING || job->worker_id != worker_id) {
+            continue;
+        }
+
+        if (!record_state_locked(job, JOB_QUEUED, 0, -1)) {
+            break;
+        }
+        requeued[--remaining] = job->number;
+    }
+
+    pthread_mutex_unlock(&jobs_mutex);
+
+    size_t requeued_count = count - remaining;
+    if (requeued_count == 0) {
+        free(requeued);
+        return 0;
+    }
+
+    if (remaining != 0) {
+        memmove(requeued, requeued + remaining,
+                requeued_count * sizeof *requeued);
+    }
+
+    *numbers = requeued;
+    return requeued_count;
+}
