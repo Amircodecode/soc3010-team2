@@ -13,13 +13,16 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
 
-#define TEAM        2
-#define MAX_WORKERS 64
-#define MAX_SLOTS   64     /* the largest K a worker may announce */
-#define JOURNAL_PATH "jobs.log"
+#define TEAM                2
+#define MAX_WORKERS         64
+#define MAX_SLOTS           64          /* the largest K a worker may announce */
+#define MAX_OUTPUT          (64u << 20) /* 64 MiB: a bigger RESULT body is refused */
+#define CANCEL_WAIT_SECONDS 3
+#define JOURNAL_PATH        "jobs.log"
 
 /* ---------- log ---------- */
 
@@ -40,44 +43,139 @@ static void say(const char *format, ...)
 
 /* ---------- workers ---------- */
 
+/*
+ * workers_lock protects this array AND every write to a worker's socket,
+ * so a RUN from one thread and a CANCEL from another never mix their bytes.
+ * Lock order: workers_lock first, then the scheduler or the job table
+ * (their functions lock and unlock inside). Never the other way round.
+ *
+ * finished_cond is signalled whenever a job ends or a worker leaves;
+ * a CANCEL of a running job waits on it for the worker's answer.
+ */
 struct worker {
-    int fd;          /* -1 = this place is empty */
-    int slots;       /* K from HELLO */
-    int free_slots;  /* how many more jobs it can take right now */
+    int id;     /* 0 = this place is empty; ids start at 1 and never repeat */
+    int fd;
+    int slots;  /* K from HELLO */
+    int busy;   /* how many of the K slots run a job right now */
 };
 
 static struct worker workers[MAX_WORKERS];
+static int last_worker_id;
 static pthread_mutex_t workers_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t finished_cond = PTHREAD_COND_INITIALIZER;
 
-static void workers_init(void)
+/* Call with workers_lock held. */
+static struct worker *find_worker(int id)
 {
-    for (int i = 0; i < MAX_WORKERS; i++)
-        workers[i].fd = -1;
+    for (int i = 0; i < MAX_WORKERS; i++) {
+        if (workers[i].id == id)
+            return &workers[i];
+    }
+    return NULL;
 }
 
-/* Returns the worker's number, or -1 if there is no room. */
+/* Call with workers_lock held. The first worker with a free slot. */
+static struct worker *free_worker(void)
+{
+    for (int i = 0; i < MAX_WORKERS; i++) {
+        if (workers[i].id != 0 && workers[i].busy < workers[i].slots)
+            return &workers[i];
+    }
+    return NULL;
+}
+
+/* Returns the new worker's id, or -1 if there is no room. */
 static int worker_add(int fd, int slots)
 {
-    int index = -1;
+    struct worker *place;
+    int id = -1;
 
     pthread_mutex_lock(&workers_lock);
-    for (int i = 0; i < MAX_WORKERS; i++) {
-        if (workers[i].fd == -1) {
-            workers[i].fd = fd;
-            workers[i].slots = slots;
-            workers[i].free_slots = slots;
-            index = i;
-            break;
-        }
+    place = find_worker(0);
+    if (place != NULL) {
+        id = ++last_worker_id;
+        place->id = id;
+        place->fd = fd;
+        place->slots = slots;
+        place->busy = 0;
     }
     pthread_mutex_unlock(&workers_lock);
-    return index;
+    return id;
 }
 
-static void worker_remove(int index)
+static void worker_remove(int id)
 {
+    struct worker *w;
+
     pthread_mutex_lock(&workers_lock);
-    workers[index].fd = -1;
+    w = find_worker(id);
+    if (w != NULL)
+        w->id = 0;
+    pthread_cond_broadcast(&finished_cond);
+    pthread_mutex_unlock(&workers_lock);
+}
+
+/* A RESULT came: one slot of this worker is free again. */
+static void worker_slot_freed(int id)
+{
+    struct worker *w;
+
+    pthread_mutex_lock(&workers_lock);
+    w = find_worker(id);
+    if (w != NULL && w->busy > 0)
+        w->busy--;
+    pthread_cond_broadcast(&finished_cond);
+    pthread_mutex_unlock(&workers_lock);
+}
+
+/* Returns 0, or -1 if the worker is gone or the send failed. */
+static int send_to_worker(int id, const char *line)
+{
+    struct worker *w;
+    int result = -1;
+
+    pthread_mutex_lock(&workers_lock);
+    w = find_worker(id);
+    if (w != NULL)
+        result = send_line(w->fd, line);
+    pthread_mutex_unlock(&workers_lock);
+    return result;
+}
+
+/* ---------- dispatch ---------- */
+
+/*
+ * Give queued jobs to free worker slots, as many as fit.
+ * Called when a job is submitted, when a worker connects and when a
+ * worker sends a RESULT: the three moments a job or a slot can appear.
+ */
+static void dispatch(void)
+{
+    struct sched_pick pick;
+    struct worker *w;
+    struct job job;
+    char line[PROTO_MAX_LINE];
+
+    pthread_mutex_lock(&workers_lock);
+    while ((w = free_worker()) != NULL && sched_next(&pick)) {
+        /* The job may have been cancelled after it was queued:
+         * then job_change refuses and we simply skip it. */
+        if (!job_find(pick.id, &job) ||
+            !job_change(pick.id, JOB_QUEUED, JOB_RUNNING, 0, w->id))
+            continue;
+
+        say("pick T%d-%d -> worker %d (priority %d, waited %d s, score %d)",
+            TEAM, pick.id, w->id, pick.priority, pick.waited, pick.score);
+
+        snprintf(line, sizeof line, "RUN T%d-%d %d %s",
+                 TEAM, job.number, job.timeout, job.command);
+        if (send_line(w->fd, line) == -1) {
+            /* The worker's own thread sees the broken connection
+             * and handles its jobs as a worker that has gone. */
+            say("could not send RUN to worker %d (%s)", w->id, strerror(errno));
+        }
+        w->busy++;
+    }
     pthread_mutex_unlock(&workers_lock);
 }
 
@@ -127,9 +225,9 @@ static void requeue_restored_jobs(void)
 
 /* ---------- parsing ---------- */
 
-/* Reads a decimal number at *p, followed by exactly one space.
- * Moves *p past the space. Returns 0, or -1 if the field is bad. */
-static int take_number(const char **p, long max, long *value)
+/* Reads the decimal digits at *p (at most max) and moves *p past them.
+ * Returns 0, or -1 if there are no digits or the number is too big. */
+static int take_digits(const char **p, long max, long *value)
 {
     const char *s = *p;
     long n = 0;
@@ -142,11 +240,17 @@ static int take_number(const char **p, long max, long *value)
             return -1;
         s++;
     }
-    if (*s != ' ')
-        return -1;
-
     *value = n;
-    *p = s + 1;
+    *p = s;
+    return 0;
+}
+
+/* A number that is followed by exactly one space (a field in the middle). */
+static int take_number(const char **p, long max, long *value)
+{
+    if (take_digits(p, max, value) == -1 || **p != ' ')
+        return -1;
+    (*p)++;
     return 0;
 }
 
@@ -156,6 +260,15 @@ static void reply(int fd, const char *line)
 {
     if (send_line(fd, line) == -1)
         say("could not send the answer (%s)", strerror(errno));
+}
+
+/* "<id> <text>", with the id exactly as the client wrote it. */
+static void reply_id(int fd, const char *id, const char *text)
+{
+    char line[PROTO_MAX_ID + 32];
+
+    snprintf(line, sizeof line, "%s %s", id, text);
+    reply(fd, line);
 }
 
 /* SUBMIT <timeout> <priority> <command...> */
@@ -185,21 +298,20 @@ static void handle_submit(int fd, const char *args)
         reply(fd, "ERROR 500 could not save the job");
         return;
     }
-    if (sched_add(id, (int)priority, time(NULL)) == -1) {
+    if (sched_add(id, (int)priority, time(NULL)) == -1)
         say("queue is full, T%d-%d stays QUEUED in the table only", TEAM, id);
-    }
 
     snprintf(id_text, sizeof id_text, "T%d-%d", TEAM, id);
     say("job %s accepted (timeout %ld, priority %ld): %s",
         id_text, timeout, priority, command);
     reply(fd, id_text);
+    dispatch();
 }
 
 /* STATUS, CANCEL and FETCH all name one id. Returns its number, or 0
  * after the answer was already sent (bad id, or an id we never issued). */
 static int known_id(int fd, const char *id)
 {
-    char line[PROTO_MAX_ID + 32];
     struct job job;
     int number;
 
@@ -209,8 +321,7 @@ static int known_id(int fd, const char *id)
     }
     number = id_number(id);
     if (number == 0 || !job_find(number, &job)) {
-        snprintf(line, sizeof line, "%s UNKNOWN", id);
-        reply(fd, line);
+        reply_id(fd, id, "UNKNOWN");
         return 0;
     }
     return number;
@@ -230,13 +341,137 @@ static void handle_status(int fd, const char *id)
     reply(fd, line);
 }
 
-/* CANCEL and FETCH need the worker side: Day 2 and Day 3. */
-static void handle_later(int fd, const char *verb, const char *id)
+/* Send "OUTPUT <size>\n" and then exactly <size> bytes of the file. */
+static int send_output(int fd, int file)
 {
-    if (known_id(fd, id) == 0)
+    struct stat info;
+    char header[48];
+    char buffer[8192];
+    off_t left;
+
+    if (fstat(file, &info) == -1)
+        return -1;
+    snprintf(header, sizeof header, "OUTPUT %lld", (long long)info.st_size);
+    if (send_line(fd, header) == -1)
+        return -1;
+
+    for (left = info.st_size; left > 0; ) {
+        size_t chunk = left > (off_t)sizeof buffer ? sizeof buffer : (size_t)left;
+        ssize_t n = read(file, buffer, chunk);
+
+        if (n < 0 && errno == EINTR)
+            continue;
+        if (n <= 0)
+            return -1;   /* the file got shorter: the client sees a cut body */
+        if (proto_send_all(fd, buffer, (size_t)n) == -1)
+            return -1;
+        left -= n;
+    }
+    return 0;
+}
+
+static void handle_fetch(int fd, const char *id)
+{
+    int number = known_id(fd, id);
+    int file;
+
+    if (number == 0)
         return;
-    say("%s %s: not implemented yet", verb, id);
-    reply(fd, "ERROR 501 not implemented yet");
+
+    switch (job_open_output(number, &file)) {
+    case JOB_FETCH_OK:
+        if (send_output(fd, file) == -1)
+            say("fetch %s: could not send the output", id);
+        close(file);
+        break;
+    case JOB_FETCH_NOT_FINISHED:
+        reply_id(fd, id, "NOT FINISHED");
+        break;
+    case JOB_FETCH_UNKNOWN:
+        reply_id(fd, id, "UNKNOWN");
+        break;
+    case JOB_FETCH_IO_ERROR:
+        reply(fd, "ERROR 500 cannot read the output");
+        break;
+    }
+}
+
+/* Wait until the job is no longer RUNNING, at most `seconds`.
+ * Returns the state it has then. */
+static enum job_state wait_until_finished(int number, int seconds)
+{
+    struct timespec deadline;
+    struct job job;
+
+    clock_gettime(CLOCK_REALTIME, &deadline);
+    deadline.tv_sec += seconds;
+
+    pthread_mutex_lock(&workers_lock);
+    while (job_find(number, &job) && job.state == JOB_RUNNING) {
+        if (pthread_cond_timedwait(&finished_cond, &workers_lock, &deadline) == ETIMEDOUT) {
+            job_find(number, &job);
+            break;
+        }
+    }
+    pthread_mutex_unlock(&workers_lock);
+    return job.state;
+}
+
+/*
+ * A queued job is cancelled at once. A running job is cancelled by its
+ * worker: we send CANCEL and answer only after the worker's
+ * RESULT ... CANCELLED is in the table. So when the client sees
+ * "CANCELLED", a status right after it says CANCELLED too (row 5), and
+ * the output file exists for fetch. If the job finished on its own first,
+ * the answer is ALREADY FINISHED.
+ */
+static void handle_cancel(int fd, const char *id)
+{
+    int number = known_id(fd, id);
+    int worker_id;
+    char line[64];
+
+    if (number == 0)
+        return;
+
+    switch (job_request_cancel(number, &worker_id)) {
+    case JOB_CANCEL_OK:
+        sched_remove(number);
+        say("job %s cancelled while queued", id);
+        reply_id(fd, id, "CANCELLED");
+        return;
+    case JOB_CANCEL_ALREADY_FINISHED:
+        reply_id(fd, id, "ALREADY FINISHED");
+        return;
+    case JOB_CANCEL_UNKNOWN:
+        reply_id(fd, id, "UNKNOWN");
+        return;
+    case JOB_CANCEL_IO_ERROR:
+        reply(fd, "ERROR 500 could not save the cancel");
+        return;
+    case JOB_CANCEL_NEEDS_WORKER:
+        break;
+    }
+
+    snprintf(line, sizeof line, "CANCEL T%d-%d", TEAM, number);
+    if (send_to_worker(worker_id, line) == -1) {
+        reply(fd, "ERROR 503 the job's worker is not reachable");
+        return;
+    }
+    say("asked worker %d to cancel %s", worker_id, id);
+
+    switch (wait_until_finished(number, CANCEL_WAIT_SECONDS)) {
+    case JOB_CANCELLED:
+        reply_id(fd, id, "CANCELLED");
+        break;
+    case JOB_RUNNING:
+    case JOB_QUEUED:
+        reply(fd, "ERROR 504 worker did not confirm the cancel");
+        break;
+    default:
+        reply_id(fd, id, "ALREADY FINISHED");
+        break;
+    }
 }
 
 static void handle_client(int fd, const char *line)
@@ -246,43 +481,128 @@ static void handle_client(int fd, const char *line)
     else if (strncmp(line, "STATUS ", 7) == 0)
         handle_status(fd, line + 7);
     else if (strncmp(line, "CANCEL ", 7) == 0)
-        handle_later(fd, "CANCEL", line + 7);
+        handle_cancel(fd, line + 7);
     else if (strncmp(line, "FETCH ", 6) == 0)
-        handle_later(fd, "FETCH", line + 6);
+        handle_fetch(fd, line + 6);
     else
         reply(fd, "ERROR 400 unknown request");
 }
 
 /* ---------- worker connection ---------- */
 
-/* The worker stays connected. Day 1: register it and print what it says.
- * Day 2: RESULT has a body after its line, so this loop will read the
- * body with proto_recv_payload, and a dispatcher will send RUN. */
+/* "DONE 0 6" / "KILLED TIMEOUT 0 6" / "KILLED SIGNAL 9 6" / "CANCELLED 0 6"
+ * -> state, result number, nbytes. Returns 0, or -1 for a bad line. */
+static int parse_result_tail(const char *tail, enum job_state *state,
+                             int *result, size_t *nbytes)
+{
+    static const struct {
+        const char *word;
+        enum job_state state;
+    } kinds[] = {
+        { "DONE ",           JOB_DONE },
+        { "KILLED TIMEOUT ", JOB_KILLED_TIMEOUT },
+        { "KILLED SIGNAL ",  JOB_KILLED_SIGNAL },
+        { "CANCELLED ",      JOB_CANCELLED },
+    };
+    long number, length;
+
+    for (size_t i = 0; i < sizeof kinds / sizeof kinds[0]; i++) {
+        size_t n = strlen(kinds[i].word);
+        const char *p = tail + n;
+
+        if (strncmp(tail, kinds[i].word, n) != 0)
+            continue;
+        if (take_number(&p, 255, &number) == -1 ||
+            take_digits(&p, MAX_OUTPUT, &length) == -1 || *p != '\0')
+            return -1;
+
+        *state = kinds[i].state;
+        *result = (int)number;
+        *nbytes = (size_t)length;
+        return 0;
+    }
+    return -1;
+}
+
+/*
+ * RESULT <id> <DONE n | KILLED TIMEOUT 0 | KILLED SIGNAL n | CANCELLED 0> <nbytes>
+ * followed by exactly nbytes bytes. The length is in the header line,
+ * so the body is read with proto_recv_exact.
+ * Returns 0, or -1 when the connection can no longer be trusted.
+ */
+static int handle_result(int fd, int worker_id, const char *args)
+{
+    char id[PROTO_MAX_ID + 1];
+    const char *space = strchr(args, ' ');
+    enum job_state state;
+    int result, number;
+    size_t nbytes;
+    char *output;
+
+    if (space == NULL || (size_t)(space - args) > PROTO_MAX_ID ||
+        parse_result_tail(space + 1, &state, &result, &nbytes) == -1) {
+        say("worker %d sent a bad RESULT line: RESULT %s", worker_id, args);
+        return -1;
+    }
+    memcpy(id, args, (size_t)(space - args));
+    id[space - args] = '\0';
+
+    output = malloc(nbytes > 0 ? nbytes : 1);
+    if (output == NULL)
+        return -1;
+    if (nbytes > 0 && proto_recv_exact(fd, output, nbytes) == -1) {
+        say("worker %d closed in the middle of the output of %s", worker_id, id);
+        free(output);
+        return -1;
+    }
+
+    number = id_number(id);
+    if (number != 0 &&
+        job_finish_from_worker(number, worker_id, state, result, output, nbytes))
+        say("job %s finished on worker %d, %zu bytes of output", id, worker_id, nbytes);
+    else
+        say("worker %d: RESULT for %s was not accepted", worker_id, id);
+    free(output);
+
+    worker_slot_freed(worker_id);
+    dispatch();
+    return 0;
+}
+
+/* The worker stays connected: it sends HELLO once, then RESULTs. */
 static void handle_worker(int fd, const char *hello)
 {
     char line[PROTO_MAX_LINE];
     long slots;
-    const char *p = hello;
-    int index;
+    int id;
 
-    if (strlen(p) > 2 || strspn(p, "0123456789") != strlen(p) ||
-        (slots = strtol(p, NULL, 10)) < 1 || slots > MAX_SLOTS) {
+    if (strlen(hello) > 2 || strspn(hello, "0123456789") != strlen(hello) ||
+        (slots = strtol(hello, NULL, 10)) < 1 || slots > MAX_SLOTS) {
         say("bad HELLO \"%s\", closing", hello);
         return;
     }
 
-    index = worker_add(fd, (int)slots);
-    if (index == -1) {
+    id = worker_add(fd, (int)slots);
+    if (id == -1) {
         say("too many workers, refusing one");
         return;
     }
-    say("worker %d connected, K=%ld", index, slots);
+    say("worker %d connected, K=%ld", id, slots);
+    dispatch();
 
-    while (proto_read_line(fd, line, sizeof line) == 1)
-        say("worker %d says: %s", index, line);
+    while (proto_read_line(fd, line, sizeof line) == 1) {
+        if (strncmp(line, "RESULT ", 7) == 0) {
+            if (handle_result(fd, id, line + 7) == -1)
+                break;
+        } else {
+            say("worker %d sent an unknown line: %s", id, line);
+        }
+    }
 
-    worker_remove(index);
-    say("worker %d disconnected", index);
+    worker_remove(id);
+    say("worker %d disconnected", id);
+    /* Its RUNNING jobs go back to the queue with Ali's jobs_worker_gone()
+     * as soon as it is on his branch (see the note in the group). */
 }
 
 /* ---------- one thread per connection ---------- */
@@ -372,7 +692,6 @@ int main(int argc, char *argv[])
     /* Logs appear at once, even when stdout goes to a file. */
     setvbuf(stdout, NULL, _IOLBF, 0);
 
-    workers_init();
     sched_init(POLICY_PRIORITY_AGING);
 
     /* Order matters: first replay the old journal into the table,
