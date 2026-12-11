@@ -67,6 +67,27 @@ static int valid_job_id(const char *id)
     return id[i] == '\0';
 }
 
+static int valid_id_argument(const char *id)
+{
+    size_t length;
+
+    if (id == NULL)
+        return 0;
+
+    length = strlen(id);
+    if (length == 0 || length > PROTO_MAX_ID)
+        return 0;
+
+    for (size_t i = 0; i < length; i++) {
+        unsigned char ch = (unsigned char)id[i];
+
+        if (ch <= 0x20 || ch >= 0x7f)
+            return 0;
+    }
+
+    return 1;
+}
+
 static int print_stdout_line(const char *line)
 {
     if (printf("%s\n", line) < 0 || fflush(stdout) == EOF)
@@ -340,7 +361,7 @@ int main(int argc, char *argv[])
             return 1;
         }
         id = argv[4];
-        if (!valid_job_id(id)) {
+        if (!valid_job_argument(id)) {
             fprintf(stderr, "client: invalid job id\n");
             return 1;
         }
