@@ -19,11 +19,16 @@
 #include <string.h>
 #include <sys/types.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 #define MAX_K       64             /* the server accepts K up to 64 */
 #define MAX_OUTPUT  (64u << 20)    /* the server refuses a bigger RESULT body */
 #define TICK_MS     100
+#define DRAIN_MS    500            /* after a kill, wait this long for EOF */
+
+/* Why the worker killed a job. waitpid only says "signal 9". */
+enum why { NOT_KILLED, BY_TIMEOUT };
 
 /* One running job. pid == 0 means the slot is free. */
 struct job {
@@ -34,6 +39,9 @@ struct job {
     int    status;                 /* from waitpid */
     char  *out;                    /* stdout and stderr, merged */
     size_t len, cap;
+    long long deadline;            /* ms, CLOCK_MONOTONIC */
+    enum why why;
+    long long killed_at;
 };
 
 static struct job jobs[MAX_K];
@@ -46,6 +54,13 @@ static void on_sigchld(int sig)
     child_exited = 1;              /* the main loop does the waitpid */
 }
 
+static long long now_ms(void)
+{
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (long long)t.tv_sec * 1000 + t.tv_nsec / 1000000;
+}
+
 static int running_jobs(void)
 {
     int n = 0;
@@ -56,7 +71,8 @@ static int running_jobs(void)
 }
 
 /* Fork /bin/sh -c cmd into slot j. Returns 0, or -1 if pipe/fork failed. */
-static int start_job(struct job *j, const char *id, const char *cmd)
+static int start_job(struct job *j, const char *id, long timeout,
+                     const char *cmd)
 {
     int fds[2];
     pid_t pid;
@@ -102,6 +118,7 @@ static int start_job(struct job *j, const char *id, const char *cmd)
     memset(j, 0, sizeof *j);
     j->pid = pid;
     j->fd = fds[0];
+    j->deadline = now_ms() + (long long)timeout * 1000;
     snprintf(j->id, sizeof j->id, "%s", id);
     return 0;
 }
@@ -165,6 +182,16 @@ static void reap_children(void)
     }
 }
 
+/* Kill the whole process group (note the minus): sh and all it started. */
+static void kill_job(struct job *j, enum why why)
+{
+    if (j->why != NOT_KILLED)
+        return;
+    j->why = why;
+    j->killed_at = now_ms();
+    kill(-j->pid, SIGKILL);
+}
+
 /* Send "RESULT <id> ..." followed by the output bytes. */
 static int send_result(int server, const char *id, const char *state,
                        const char *out, size_t len)
@@ -185,7 +212,10 @@ static int finish_job(int server, struct job *j)
     char state[32];
     int result;
 
-    if (WIFSIGNALED(j->status))
+    /* The reason is checked first, so a timeout kill is never "DONE 0". */
+    if (j->why == BY_TIMEOUT)
+        snprintf(state, sizeof state, "KILLED TIMEOUT 0");
+    else if (WIFSIGNALED(j->status))
         snprintf(state, sizeof state, "KILLED SIGNAL %d", WTERMSIG(j->status));
     else
         snprintf(state, sizeof state, "DONE %d", WEXITSTATUS(j->status));
@@ -240,7 +270,7 @@ static int handle_line(int server, char *line, int k)
             fprintf(stderr, "worker: no free slot for %s\n", id);
             return 0;
         }
-        if (start_job(j, id, cmd) == -1)
+        if (start_job(j, id, timeout, cmd) == -1)
             return send_result(server, id, "DONE 127", NULL, 0);
     }
     return 0;
@@ -342,6 +372,12 @@ int main(int argc, char **argv)
                 continue;
             if (!connected && !j->reaped)
                 kill(-j->pid, SIGKILL);    /* nobody will take the result */
+            if (now_ms() >= j->deadline)
+                kill_job(j, BY_TIMEOUT);
+            /* A process that left the group (setsid) can keep the pipe
+             * open for ever: stop waiting for it. */
+            if (j->why != NOT_KILLED && now_ms() - j->killed_at > DRAIN_MS)
+                close_pipe(j);
             if (j->reaped && j->fd == -1 && finish_job(server, j) == -1)
                 connected = 0;
         }
