@@ -28,7 +28,7 @@
 #define DRAIN_MS    500            /* after a kill, wait this long for EOF */
 
 /* Why the worker killed a job. waitpid only says "signal 9". */
-enum why { NOT_KILLED, BY_TIMEOUT };
+enum why { NOT_KILLED, BY_TIMEOUT, BY_CANCEL };
 
 /* One running job. pid == 0 means the slot is free. */
 struct job {
@@ -213,7 +213,9 @@ static int finish_job(int server, struct job *j)
     int result;
 
     /* The reason is checked first, so a timeout kill is never "DONE 0". */
-    if (j->why == BY_TIMEOUT)
+    if (j->why == BY_CANCEL)
+        snprintf(state, sizeof state, "CANCELLED 0");
+    else if (j->why == BY_TIMEOUT)
         snprintf(state, sizeof state, "KILLED TIMEOUT 0");
     else if (WIFSIGNALED(j->status))
         snprintf(state, sizeof state, "KILLED SIGNAL %d", WTERMSIG(j->status));
@@ -272,6 +274,11 @@ static int handle_line(int server, char *line, int k)
         }
         if (start_job(j, id, timeout, cmd) == -1)
             return send_result(server, id, "DONE 127", NULL, 0);
+    } else if (strncmp(line, "CANCEL ", 7) == 0) {
+        /* Not found means it has already ended and its RESULT is sent. */
+        for (int i = 0; i < k; i++)
+            if (jobs[i].pid != 0 && strcmp(jobs[i].id, line + 7) == 0)
+                kill_job(&jobs[i], BY_CANCEL);
     }
     return 0;
 }
