@@ -8,6 +8,7 @@
 #include "proto.h"
 
 #include <errno.h>
+#include <fcntl.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -194,6 +195,8 @@ int main(int argc, char **argv)
         fprintf(stderr, "worker: cannot connect to %s:%d\n", host, port);
         return 1;
     }
+    /* Jobs must not inherit the connection: exec closes it in the child. */
+    fcntl(fd, F_SETFD, FD_CLOEXEC);
 
     /* tests/check.sh waits for exactly this line; stdout is a file there,
      * so without fflush it would sit in the buffer. */
