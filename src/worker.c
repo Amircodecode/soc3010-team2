@@ -6,7 +6,8 @@
  *
  * The worker never waits for one job. One poll() watches the server socket
  * and the output pipe of every running job; finished children are collected
- * with waitpid(WNOHANG) after SIGCHLD.
+ * with waitpid(WNOHANG) after SIGCHLD. On SIGTERM (or Ctrl-C) it kills the
+ * jobs, reports them and exits.
  */
 #include "proto.h"
 
@@ -17,6 +18,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/socket.h>
+#include <sys/time.h>
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -26,9 +29,10 @@
 #define MAX_OUTPUT  (64u << 20)    /* the server refuses a bigger RESULT body */
 #define TICK_MS     100
 #define DRAIN_MS    500            /* after a kill, wait this long for EOF */
+#define EXIT_MS     1500           /* SIGTERM: we must be gone within 2 s */
 
 /* Why the worker killed a job. waitpid only says "signal 9". */
-enum why { NOT_KILLED, BY_TIMEOUT, BY_CANCEL };
+enum why { NOT_KILLED, BY_TIMEOUT, BY_CANCEL, BY_SHUTDOWN };
 
 /* One running job. pid == 0 means the slot is free. */
 struct job {
@@ -47,6 +51,7 @@ struct job {
 static struct job jobs[MAX_K];
 
 static volatile sig_atomic_t child_exited;
+static volatile sig_atomic_t stop_requested;
 
 static void on_sigchld(int sig)
 {
@@ -59,6 +64,12 @@ static long long now_ms(void)
     struct timespec t;
     clock_gettime(CLOCK_MONOTONIC, &t);
     return (long long)t.tv_sec * 1000 + t.tv_nsec / 1000000;
+}
+
+static void on_stop(int sig)
+{
+    (void)sig;
+    stop_requested = 1;            /* the main loop does the work */
 }
 
 static int running_jobs(void)
@@ -310,6 +321,9 @@ int main(int argc, char **argv)
     sigemptyset(&sa.sa_mask);
     sa.sa_handler = on_sigchld;
     sigaction(SIGCHLD, &sa, NULL);
+    sa.sa_handler = on_stop;
+    sigaction(SIGTERM, &sa, NULL);
+    sigaction(SIGINT, &sa, NULL);  /* jobs are in other groups: Ctrl-C too */
 
     server = proto_connect(host, port);
     if (server == -1) {
@@ -331,12 +345,22 @@ int main(int argc, char **argv)
     }
 
     int connected = 1;
-    while (connected || running_jobs() > 0) {
+    long long give_up = 0;         /* set when we start to shut down */
+
+    while ((connected && !stop_requested) || running_jobs() > 0) {
         struct pollfd fds[MAX_K + 1];
         struct job *owner[MAX_K + 1];
         int n = 0;
 
-        if (connected) {
+        if (stop_requested && give_up == 0) {
+            /* A server that does not read must not make us hang in write. */
+            struct timeval limit = { 0, 500000 };
+            setsockopt(server, SOL_SOCKET, SO_SNDTIMEO, &limit, sizeof limit);
+            give_up = now_ms() + EXIT_MS;
+        }
+
+        /* While shutting down we take no more RUN lines. */
+        if (connected && !stop_requested) {
             fds[n].fd = server;
             fds[n].events = POLLIN;
             owner[n++] = NULL;
@@ -377,7 +401,9 @@ int main(int argc, char **argv)
             struct job *j = &jobs[i];
             if (j->pid == 0)
                 continue;
-            if (!connected && !j->reaped)
+            if (stop_requested)
+                kill_job(j, BY_SHUTDOWN);  /* reported as KILLED SIGNAL 9 */
+            else if (!connected && !j->reaped)
                 kill(-j->pid, SIGKILL);    /* nobody will take the result */
             if (now_ms() >= j->deadline)
                 kill_job(j, BY_TIMEOUT);
@@ -388,6 +414,9 @@ int main(int argc, char **argv)
             if (j->reaped && j->fd == -1 && finish_job(server, j) == -1)
                 connected = 0;
         }
+
+        if (give_up != 0 && now_ms() > give_up)
+            break;                 /* init reaps whatever is left */
     }
 
     close(server);
