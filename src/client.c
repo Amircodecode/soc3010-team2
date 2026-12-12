@@ -361,7 +361,7 @@ int main(int argc, char *argv[])
             return 1;
         }
         id = argv[4];
-        if (!valid_job_argument(id)) {
+        if (!valid_id_argument(id)) {
             fprintf(stderr, "client: invalid job id\n");
             return 1;
         }
