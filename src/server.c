@@ -7,12 +7,14 @@
 #include "sched.h"
 
 #include <errno.h>
+#include <fcntl.h>
 #include <pthread.h>
 #include <signal.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/select.h>
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
@@ -676,24 +678,59 @@ static void start_thread(int fd)
     pthread_detach(thread);
 }
 
-/* net.h's server_accept() exits the whole server if accept fails.
- * Here a signal (EINTR) or a client that gave up (ECONNABORTED) is
- * not a reason to stop: we simply accept again. */
-static int accept_connection(int listen_fd)
-{
-    for (;;) {
-        int fd = accept(listen_fd, NULL, NULL);
+/* ---------- SIGTERM ---------- */
 
+/*
+ * The handler only sets a flag; the main loop does the work.
+ *
+ * SIGTERM is blocked in every thread from the very start of main (threads
+ * inherit the mask), and it is let through only inside pselect() while
+ * the main thread waits for a connection. So:
+ *  - the signal never lands in a client or worker thread, where nobody
+ *    would look at the flag;
+ *  - it cannot arrive between "check the flag" and "start waiting":
+ *    pselect unblocks it and starts waiting in one atomic step.
+ */
+static volatile sig_atomic_t stopping;
+
+static void on_sigterm(int signo)
+{
+    (void)signo;
+    stopping = 1;
+}
+
+/* Wait for the next connection. Returns its descriptor, or -1 when the
+ * server must stop (SIGTERM) or accept failed for real. */
+static int wait_for_connection(int listen_fd, const sigset_t *wait_mask)
+{
+    fd_set ready;
+
+    while (!stopping) {
+        FD_ZERO(&ready);
+        FD_SET(listen_fd, &ready);
+        if (pselect(listen_fd + 1, &ready, NULL, NULL, NULL, wait_mask) == -1) {
+            if (errno == EINTR)
+                continue;           /* the loop condition looks at the flag */
+            return -1;
+        }
+
+        /* The listening socket is non-blocking: if the client gave up
+         * between pselect and accept, we get EAGAIN instead of hanging
+         * in accept with SIGTERM blocked. */
+        int fd = accept(listen_fd, NULL, NULL);
         if (fd >= 0)
             return fd;
-        if (errno == EINTR || errno == ECONNABORTED)
-            continue;
-        return -1;
+        if (errno != EAGAIN && errno != EWOULDBLOCK &&
+            errno != ECONNABORTED && errno != EINTR)
+            return -1;
     }
+    return -1;
 }
 
 int main(int argc, char *argv[])
 {
+    struct sigaction action;
+    sigset_t term, wait_mask;
     char *end;
     long port;
     int listen_fd;
@@ -714,6 +751,19 @@ int main(int argc, char *argv[])
     /* Logs appear at once, even when stdout goes to a file. */
     setvbuf(stdout, NULL, _IOLBF, 0);
 
+    /* No SA_RESTART: pselect must return with EINTR. */
+    memset(&action, 0, sizeof action);
+    action.sa_handler = on_sigterm;
+    sigemptyset(&action.sa_mask);
+    sigaction(SIGTERM, &action, NULL);
+
+    /* Block SIGTERM now, before any thread exists; wait_mask is the
+     * same mask with SIGTERM let through, used only by pselect. */
+    sigemptyset(&term);
+    sigaddset(&term, SIGTERM);
+    pthread_sigmask(SIG_BLOCK, &term, &wait_mask);
+    sigdelset(&wait_mask, SIGTERM);
+
     sched_init(POLICY_PRIORITY_AGING);
 
     /* Order matters: first replay the old journal into the table,
@@ -731,18 +781,30 @@ int main(int argc, char *argv[])
     jobs_attach_journal(journal_fd);
 
     listen_fd = server_listen((int)port);
+    fcntl(listen_fd, F_SETFL, fcntl(listen_fd, F_GETFL) | O_NONBLOCK);
     say("listening on port %ld", port);
     say("policy: %s", sched_policy_name());
     requeue_restored_jobs();
 
     for (;;) {
-        int fd = accept_connection(listen_fd);
+        int fd = wait_for_connection(listen_fd, &wait_mask);
 
-        if (fd == -1) {
-            say("accept failed (%s), trying again", strerror(errno));
-            sleep(1);
+        if (fd >= 0) {
+            start_thread(fd);
             continue;
         }
-        start_thread(fd);
+        if (stopping)
+            break;
+        say("accept failed (%s), trying again", strerror(errno));
+        sleep(1);
     }
+
+    /* Every journal line is already on disk (journal_append calls fsync),
+     * so nothing is left to save. Closing the listening socket frees the
+     * port at once (server_listen set SO_REUSEADDR), and exit closes the
+     * rest: workers see the connection end, and the RUNNING jobs become
+     * QUEUED again at the next start. */
+    say("SIGTERM, shutting down");
+    close(listen_fd);
+    return 0;
 }
