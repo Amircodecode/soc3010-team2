@@ -19,7 +19,7 @@
 # "Нет такого файла" and row 3 would fail although the code is right.
 export LC_ALL=C
 
-cd"$(dirname "$0")/.." || exit 1      # always run from the repository root
+cd "$(dirname "$0")/.." || exit 1      # always run from the repository root
 
 C="./client 127.0.0.1 5000"
 PORT=5000
