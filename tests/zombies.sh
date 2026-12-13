@@ -18,7 +18,8 @@
 
 cd "$(dirname "$0")/.." || exit 1
 
-C="./client 127.0.0.1 5000"
+HOST=${HOST:-127.0.0.1}                # server address, as in check.sh
+C="./client $HOST 5000"
 ID_RE='^T2-[0-9]+$'
 
 NOJOBS=0

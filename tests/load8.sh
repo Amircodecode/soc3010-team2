@@ -9,13 +9,14 @@
 #
 # Start the server and a worker first, then:
 #     ./server 5000 &
-#     ./worker 127.0.0.1 5000 1 &
+#     ./worker $HOST 5000 1 &
 #     tests/load8.sh            eight clients
 #     tests/load8.sh 20         twenty clients
 
 cd "$(dirname "$0")/.." || exit 1
 
-C="./client 127.0.0.1 5000"
+HOST=${HOST:-127.0.0.1}                # server address, as in check.sh
+C="./client $HOST 5000"
 ID_RE='^T2-[0-9]+$'
 N=${1:-8}
 LIMIT=$(( N * 2 + 9 ))          # seconds until every job must be DONE 0

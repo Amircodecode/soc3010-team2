@@ -9,7 +9,8 @@
 #     tests/check.sh 2 3 9      only rows 2, 3 and 9 (row 1 always runs:
 #                               it builds and starts the server and the worker)
 #
-# Like the assistant's script it runs everything on one machine over 127.0.0.1,
+# Like the assistant's script it runs everything on one machine over 127.0.0.1
+# by default; HOST=<server address> tests/check.sh uses another address,
 # and from the client it compares only the FIRST line of standard output and
 # the exit code. "Within 2 s" in a row is generous: like the assistant's script
 # we wait twice that (4 s). Written for Ubuntu: rows 10 and 11 need
@@ -21,12 +22,13 @@ export LC_ALL=C
 
 cd "$(dirname "$0")/.." || exit 1      # always run from the repository root
 
-C="./client 127.0.0.1 5000"
+HOST=${HOST:-127.0.0.1}                # server address: HOST=192.168.100.10 tests/check.sh
 PORT=5000
+C="./client $HOST $PORT"
 TEAM=T2                                # our job ids are T2-1, T2-2, ...
 ID_RE="^$TEAM-[0-9]+\$"
 SERVER_LINE="server: listening on port $PORT"
-WORKER_LINE="worker: connected to 127.0.0.1:$PORT, K=1"
+WORKER_LINE="worker: connected to $HOST:$PORT, K=1"
 
 PASSED=0
 TOTAL=0
@@ -173,7 +175,7 @@ start_server() {
     wait_line "$WORK/$1.out" "$SERVER_LINE" 4 || first_line_problem "$1" "$SERVER_LINE"
 }
 start_worker() {
-    ./worker 127.0.0.1 $PORT 1 >"$WORK/$1.out" 2>"$WORK/$1.err" &
+    ./worker $HOST $PORT 1 >"$WORK/$1.out" 2>"$WORK/$1.err" &
     WPID=$!
     wait_line "$WORK/$1.out" "$WORKER_LINE" 4 || first_line_problem "$1" "$WORKER_LINE"
 }
@@ -351,14 +353,14 @@ row7() {
     end_row
 }
 
-# 8  nc 127.0.0.1 5000 connects and types nothing ; meanwhile $C submit "echo x" 10
+# 8  nc $HOST 5000 connects and types nothing ; meanwhile $C submit "echo x" 10
 #    -> the submit gets its id within 2 s
 row8() {
     start_row 8
     have_client || { end_row; return; }
     local t0 took
     # "sleep 20 |" keeps nc's input open, so nc stays connected and says nothing
-    sleep 20 | nc 127.0.0.1 $PORT >/dev/null 2>&1 &
+    sleep 20 | nc $HOST $PORT >/dev/null 2>&1 &
     NCPID=$!
     sleep 0.5
     t0=$(now_ms)
@@ -534,7 +536,7 @@ want() { case " $ROWS " in *" $1 "*) return 0 ;; esac; return 1; }
 [ "$(uname)" = Linux ] ||
     echo "warning: written for Ubuntu; rows 10 and 11 need /proc and ps --ppid"
 
-if nc -z -w 1 127.0.0.1 $PORT 2>/dev/null; then
+if nc -z -w 1 $HOST $PORT 2>/dev/null; then
     echo "port $PORT is busy: stop the server that is running (pkill -xf \"./server $PORT\")"
     exit 1
 fi
