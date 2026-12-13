@@ -15,7 +15,11 @@
 # we wait twice that (4 s). Written for Ubuntu: rows 10 and 11 need
 # ps --ppid and /proc.
 
-cd "$(dirname "$0")/.." || exit 1      # always run from the repository root
+# Messages in English on every laptop: on a Russian system ls prints
+# "Нет такого файла" and row 3 would fail although the code is right.
+export LC_ALL=C
+
+cd"$(dirname "$0")/.." || exit 1      # always run from the repository root
 
 C="./client 127.0.0.1 5000"
 PORT=5000
