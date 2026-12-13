@@ -35,6 +35,7 @@ TOTAL=0
 SPID=          # pid of the server we started
 WPID=          # pid of the worker we started
 NCPID=         # pid of the silent nc client (row 8)
+ROW_IDS=()     # ids the current row submitted, cancelled by clean_row
 
 
 # ---------------------------------------------------------------- helpers
@@ -42,7 +43,7 @@ NCPID=         # pid of the silent nc client (row 8)
 now_ms() { date +%s%3N; }
 
 # Every row does: start_row N, then bad "..." for each problem, then end_row.
-start_row() { ROW=$1; WHY=; TOTAL=$((TOTAL + 1)); }
+start_row() { ROW=$1; WHY=; ROW_IDS=(); TOTAL=$((TOTAL + 1)); }
 bad()       { WHY="${WHY:+$WHY; }$*"; }
 end_row() {
     if [ -z "$WHY" ]; then
@@ -51,6 +52,34 @@ end_row() {
     else
         echo "row $ROW: FAIL (got $WHY)"
     fi
+    clean_row
+}
+
+# The commands the rows run as jobs. A job left running would keep the only
+# worker (K=1) busy, and then the next rows would fail too.
+JOB_CMDS=("sleep 100" "sleep 30" "sleep 3" "sleep 2")
+
+# clean_row: each row starts clean. After a FAIL, cancel every job of the row
+# that is still QUEUED or RUNNING, so it is not run later; then kill any job
+# process that is still there, and give the worker a moment to report it.
+# A row that passed has nothing left, so this costs nothing then.
+clean_row() {
+    local id p left=0
+    if [ -n "$WHY" ] && [ -x ./client ]; then
+        for id in "${ROW_IDS[@]}"; do
+            c status "$id"
+            case "$OUT" in
+                "$id QUEUED" | "$id RUNNING") c cancel "$id" ;;
+            esac
+        done
+    fi
+    for p in "${JOB_CMDS[@]}"; do
+        pgrep -xf "$p" >/dev/null || continue
+        pkill -KILL -xf "$p"
+        left=1
+    done
+    [ "$left" = 1 ] && sleep 1
+    ROW_IDS=()
 }
 
 # c <verb> <args...>: the same as $C <verb> <args...>, at most 5 s, and it
@@ -62,6 +91,9 @@ c() {
     OUT=$(head -n 1 "$WORK/out")
     ALL=$(cat "$WORK/out")
     ERR=$(head -n 1 "$WORK/err")
+    # remember the ids this row submitted, for clean_row
+    [ "$1" = submit ] && [ "$RC" = 0 ] && [[ $OUT =~ $ID_RE ]] && ROW_IDS+=("$OUT")
+    return 0
 }
 
 # got: what the last client call gave, for a FAIL message.
@@ -336,6 +368,7 @@ row7() {
         id=$(head -n 1 "$WORK/row7.$i")
         if [ "$rc" = 0 ] && [[ $id =~ $ID_RE ]]; then
             ids+=("$id")
+            ROW_IDS+=("$id")
         else
             bad "client $i \"$id\" exit $rc"
         fi
