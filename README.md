@@ -66,10 +66,13 @@ does not reconnect by itself: start it again after the server.
 tests/check.sh              all 13 rows of Details 1 (builds, starts a server and a worker)
 tests/check.sh 4 5 12       only some rows (row 1 always runs)
 HOST=192.168.100.10 tests/check.sh    the same, with the server's address instead of 127.0.0.1
-tests/fds.sh                no leaked descriptors around 100 jobs (server and worker running)
+tests/fds.sh                no leaked descriptors around 100 jobs
 tests/zombies.sh            no zombie children
 tests/load8.sh              8 clients at once: 8 different ids, all DONE 0
 ```
+
+`check.sh` starts its own server and worker. `fds.sh`, `zombies.sh` and `load8.sh` need them
+already running: `./server 5000 &` and `./worker 127.0.0.1 5000 1 &`.
 
 ## Layout
 
